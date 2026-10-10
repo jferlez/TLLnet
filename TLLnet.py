@@ -62,6 +62,7 @@ class TLLnet:
             self.M=uo_regions
 
         self.model = None
+        self.serialized = False
 
         self.localLinearFns = [[np.zeros((self.N,self.n),dtype=self.dtype),np.zeros((self.N,),dtype=self.dtype)] for k in range(self.m)]
         if numbaAvailable:
@@ -72,14 +73,37 @@ class TLLnet:
                         self.localLinearFnsNumbaBias[(out*self.N):((out+1)*self.N),0]  \
                     ] for out in range(self.m)]
         self.selectorSets = [[frozenset([0])] for k in range(self.m)]
+        self.selectorSetsNumbaPython=None
         if numbaAvailable:
             self.selectorSetsNumba = nb.typed.List([ \
                     nb.typed.List([ (out * self.N) + np.array(list(i), dtype=np.int64) for i in self.selectorSets[out] ])
                     for out in range(self.m)
                 ])
+    def serialize(self):
+        if not self.serialized:
+            self.selectorSetsNumba = None
+            self.serialized = True
+    def deserialize(self):
+        if self.serialized and numbaAvailable:
+            self.selectorSetsNumba = nb.typed.List([ \
+                    nb.typed.List([ (out * self.N) + np.array(list(i), dtype=np.int64) for i in self.selectorSets[out] ])
+                    for out in range(self.m)
+                ])
+            self.serialized = False
 
     def getLocalLinearFns(self):
         return self.localLinearFns
+
+    def getLocalLinearFnsCDD(self, out=None):
+        if out is not None: assert out >= 0 and out < self.m, f'ERROR: TLL has only {self.m} outputs'
+        retVal = [\
+                    np.hstack([ \
+                        -self.localLinearFns[out][1].reshape(self.N,1), \
+                        -self.localLinearFns[out][0].reshape(self.N,self.n) \
+                    ]) \
+                    for outT in ( [out] if out is None else range(self.m) ) \
+                ]
+        return retVal[0] if out is not None else retVal
 
     def setLocalLinearFns(self,localLinearFns):
 
@@ -97,6 +121,7 @@ class TLLnet:
                 self.setKerasLocalLinFns(self.localLinearFns[k][0].T, self.localLinearFns[k][1], out=k)
 
         if numbaAvailable:
+            if self.serialized: self.deserialize()
             self.localLinearFnsNumbaKern = np.vstack([self.localLinearFns[out][0] for out in range(self.m)])
             self.localLinearFnsNumbaBias = np.vstack([self.localLinearFns[out][1].reshape(-1,1) for out in range(self.m)]).reshape(-1,1)
             self.localLinearFns = [[ \
@@ -127,6 +152,8 @@ class TLLnet:
                     nb.typed.List([ (out * self.N) + np.array(list(i), dtype=np.int64) for i in self.selectorSets[out] ])
                     for out in range(self.m)
                 ])
+            self.selectorSetsNumbaPython = None
+            self.serialized = False
 
     def pointEval(self,pt):
         localEval = [ lf[0] @ pt.reshape(self.n,1) + lf[1].reshape(self.N,1) for lf in self.localLinearFns ]
@@ -157,6 +184,7 @@ class TLLnet:
             pts = inPts
 
         if numbaAvailable:
+            if self.serialized: self.deserialize()
             return getActiveAtHelperNumba(self.n, self.N, self.M, self.m, self.localLinearFnsNumbaKern, self.localLinearFnsNumbaBias, self.selectorSetsNumba, pts, 1e-8)
         else:
             localEval = [ lf[0] @ pts.reshape(self.n, pts.shape[1]) + lf[1].reshape(self.N,1) for lf in self.localLinearFns ]
