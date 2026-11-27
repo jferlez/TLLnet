@@ -21,18 +21,10 @@ try:
     from numba.core import types
     from numba.typed import Dict
     from numba.np.unsafe.ndarray import to_fixed_tuple
-    selectorSetType = nb.typeof( \
-                            nb.typed.List([ \
-                                nb.typed.List([np.array([1,2], dtype=np.int64) for k in range(2)]) \
-                                for _ in range(2) \
-                            ]) \
-                        )
-    minTermListType = nb.typeof( \
-                            nb.typed.List([ \
-                                np.array([1,2], dtype=np.int64) \
-                                for _ in range(2) \
-                            ]) \
-                        )
+    # (Written out instead of taken with nb.typeof from example lists: building a typed List in the interpreter
+    # makes Numba compile the list's methods, in every process and without a disk cache.)
+    minTermListType = types.ListType(types.int64[::1])
+    selectorSetType = types.ListType(minTermListType)
     numbaAvailable = True
 except ImportError:
     print('Warning (TLLnet): Numba is unavailable. \'evalAt\' method will be unaccelerated.')
@@ -75,20 +67,14 @@ class TLLnet:
         self.selectorSets = [[frozenset([0])] for k in range(self.m)]
         self.selectorSetsNumbaPython=None
         if numbaAvailable:
-            self.selectorSetsNumba = nb.typed.List([ \
-                    nb.typed.List([ (out * self.N) + np.array(list(i), dtype=np.int64) for i in self.selectorSets[out] ])
-                    for out in range(self.m)
-                ])
+            self.selectorSetsNumba = selectorSetsToNumba(self.selectorSets, self.N)
     def serialize(self):
         if not self.serialized:
             self.selectorSetsNumba = None
             self.serialized = True
     def deserialize(self):
         if self.serialized and numbaAvailable:
-            self.selectorSetsNumba = nb.typed.List([ \
-                    nb.typed.List([ (out * self.N) + np.array(list(i), dtype=np.int64) for i in self.selectorSets[out] ])
-                    for out in range(self.m)
-                ])
+            self.selectorSetsNumba = selectorSetsToNumba(self.selectorSets, self.N)
             self.serialized = False
 
     def getLocalLinearFns(self):
@@ -148,10 +134,7 @@ class TLLnet:
                     if sIdx < len(self.selectorSets[k])-1:
                         sIdx += 1
         if numbaAvailable:
-            self.selectorSetsNumba = nb.typed.List([ \
-                    nb.typed.List([ (out * self.N) + np.array(list(i), dtype=np.int64) for i in self.selectorSets[out] ])
-                    for out in range(self.m)
-                ])
+            self.selectorSetsNumba = selectorSetsToNumba(self.selectorSets, self.N)
             self.selectorSetsNumbaPython = None
             self.serialized = False
 
@@ -373,6 +356,37 @@ def intToSet(input_int):
         index += 1
         intCopy = intCopy >> 1
     return frozenset(output_list)
+
+if numbaAvailable:
+    # The typed List of typed Lists of index arrays that getActiveAtHelperNumba takes, built inside a compiled (and
+    # disk-cached) function from a flat encoding, so that the interpreter never operates on a typed List:
+    #   flat[setEnds[s-1]:setEnds[s]] are the indices of set s (sets numbered across all outputs, setEnds[-1] := 0)
+    #   sets outEnds[o-1]:outEnds[o] belong to output o
+    @njit(selectorSetType(nb.types.int64[::1], nb.types.int64[::1], nb.types.int64[::1]), cache=True)
+    def selectorSetsFromFlat(flat, setEnds, outEnds):
+        retVal = nb.typed.List.empty_list(minTermListType)
+        s = 0
+        start = 0
+        for o in range(outEnds.shape[0]):
+            inner = nb.typed.List.empty_list(nb.types.int64[::1])
+            while s < outEnds[o]:
+                inner.append(flat[start:setEnds[s]].copy())
+                start = setEnds[s]
+                s += 1
+            retVal.append(inner)
+        return retVal
+
+    # selectorSets[out] is a list of sets of local linear function indices; the entries are out * N + index
+    def selectorSetsToNumba(selectorSets, N):
+        flat = []
+        setEnds = []
+        outEnds = []
+        for out in range(len(selectorSets)):
+            for i in selectorSets[out]:
+                flat.extend([(out * N) + idx for idx in list(i)])
+                setEnds.append(len(flat))
+            outEnds.append(len(setEnds))
+        return selectorSetsFromFlat(np.array(flat,dtype=np.int64), np.array(setEnds,dtype=np.int64), np.array(outEnds,dtype=np.int64))
 
 if numbaAvailable:
     @njit( \
