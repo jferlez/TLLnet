@@ -30,6 +30,10 @@ except ImportError:
     print('Warning (TLLnet): Numba is unavailable. \'evalAt\' method will be unaccelerated.')
     numbaAvailable = False
 
+# A TLL with ONE output. Its local linear functions and selector sets are still kept as lists indexed by output
+# (of length 1: localLinearFns[0], selectorSets[0]) and it has m = 1, so that code written for several outputs can
+# use a TLLnet where a TLLnetMulti is expected. A TLL with several outputs is a TLLnetMulti (below): a list of
+# TLLnet objects, each with its own number of local linear functions N and of selector sets M.
 class TLLnet:
 
     props = ['n','N','M','m','localLinearFns','selectorSets','TLLFormatVersion']
@@ -40,7 +44,7 @@ class TLLnet:
         self.dtype = npDataType
 
         assert type(input_dim) == int and input_dim >= 1 , 'input_dim must be an integer >=1.'
-        assert type(output_dim) == int and output_dim >= 1 , 'output_dim must be an integer >=1.'
+        assert type(output_dim) == int and output_dim == 1 , 'A TLLnet has one output (output_dim must be 1); use TLLnetMulti for a TLL with several outputs.'
         assert type(linear_fns) == int and linear_fns >= 1 , 'linear_fns must be an integer >=1.'
         assert (uo_regions is None) or (type(uo_regions) == int and uo_regions >= 1) , 'uo_regions must be None or an integer >=1.'
 
@@ -53,7 +57,6 @@ class TLLnet:
         else:
             self.M=uo_regions
 
-        self.model = None
         self.serialized = False
 
         self.localLinearFns = [[np.zeros((self.N,self.n),dtype=self.dtype),np.zeros((self.N,),dtype=self.dtype)] for k in range(self.m)]
@@ -68,6 +71,11 @@ class TLLnet:
         self.selectorSetsNumbaPython=None
         if numbaAvailable:
             self.selectorSetsNumba = selectorSetsToNumba(self.selectorSets, self.N)
+    # The single-output TLLs that make up this TLL, as for a TLLnetMulti: this object itself
+    @property
+    def outputs(self):
+        return [self]
+
     def serialize(self):
         if not self.serialized:
             self.selectorSetsNumba = None
@@ -102,9 +110,6 @@ class TLLnet:
         for out in range(self.m):
             for i in range(2):
                 np.copyto(self.localLinearFns[out][i], localLinearFns[out][i])
-        if self.model is not None:
-            for k in range(self.m):
-                self.setKerasLocalLinFns(self.localLinearFns[k][0].T, self.localLinearFns[k][1], out=k)
 
         if numbaAvailable:
             if self.serialized: self.deserialize()
@@ -126,13 +131,6 @@ class TLLnet:
 
 
         self.selectorSets = deepcopy(selectorSets)
-        if self.model is not None:
-            for k in range(self.m):
-                sIdx = 0
-                for j in range(self.M):
-                    self.setKerasSelector(self.selectorMatKerasFromSet(self.selectorSets[k][sIdx]), j, out=k )
-                    if sIdx < len(self.selectorSets[k])-1:
-                        sIdx += 1
         if numbaAvailable:
             self.selectorSetsNumba = selectorSetsToNumba(self.selectorSets, self.N)
             self.selectorSetsNumbaPython = None
@@ -204,8 +202,8 @@ class TLLnet:
         if len(ext.shape)==1:
             ext = np.vstack([ext for i in range(self.n)])
 
-        self.localLinearFns = []
-        self.selectorSets = []
+        newLocalLinearFns = []
+        newSelectorSets = []
 
         for out in range(self.m):
             kern = np.random.normal(loc=0, scale=scale/10, size=(self.n, self.N)).astype(self.dtype)
@@ -245,13 +243,12 @@ class TLLnet:
                 selMats[k] = selMats[matCounter-1]
             # kern = np.diag(0.5*(ext[out][1]-ext[out][0])/np.max(np.abs(intersections),axis=0)) @ kern
             kern = scale * (np.max(np.abs(intersections))) * kern
-            self.localLinearFns.append([kern.T,bias])
-            self.selectorSets.append(selSets[0:matCounter])
-            if self.model is not None:
-                self.setKerasLocalLinFns(kern,bias,out=out)
-                for k in range(self.M):
-                    self.setKerasSelector(selMats[k],k,out=out)
+            newLocalLinearFns.append([kern.T,bias])
+            newSelectorSets.append(selSets[0:matCounter])
             # print(intersections)
+        # (through the setters, so that the arrays evalAt works with are updated as well)
+        self.setLocalLinearFns(newLocalLinearFns)
+        self.setSelectorSets(newSelectorSets)
 
 
 
@@ -282,6 +279,14 @@ class TLLnet:
         props = copy(cls.props)
         if not all([p in tllDict for p in props]):
             raise(TypeError(f'{tllfile} does not contain a valid TLL Format. One or more properties are missing.'))
+        if tllDict['m'] != 1:
+            raise(TypeError(f'{tllfile} describes a TLL with {tllDict["m"]} outputs; a {cls.__name__} has one output. Use TLLnetMulti.fromTLLFormat to load it.'))
+        if type(tllDict['N']) is list or type(tllDict['M']) is list:
+            # A one-output TLL saved by TLLnetMulti: N and M are lists with one entry per output
+            tllDict = dict(tllDict)
+            for p in ['N','M']:
+                if type(tllDict[p]) is list and len(tllDict[p]) == 1:
+                    tllDict[p] = tllDict[p][0]
         dtype = npDataType
         props = ['n','N','M','m']
         if validateFile:
@@ -321,6 +326,233 @@ class TLLnet:
         tllDict = cls.fromTLLFormatDict(tllfile, validateFile=validateFile)
         tll = cls(**{ky:tllDict[val] for ky, val in cls.constructorArgs.items() if val in tllDict})
         tll.dtype = tllDict['dtype']
+        tll.setLocalLinearFns(tllDict['localLinearFns'])
+        tll.setSelectorSets(tllDict['selectorSets'])
+
+        return tll
+
+
+# A TLL with several outputs: a list of single-output TLLnet objects (or objects of a subclass of TLLnet), one per
+# output. The outputs share the input dimension n and nothing else: each has its own number of local linear
+# functions N and of selector sets M, and whatever else its class keeps.
+#
+#   multi.m, multi.n        number of outputs, input dimension
+#   multi[k], multi.outputs the TLLnet of output k, the list of all of them
+#   multi.localLinearFns    [[kern_0, bias_0], [kern_1, bias_1], ...]   (the arrays of the outputs, not copies)
+#   multi.selectorSets      [selector sets of output 0, of output 1, ...]
+#   multi.NPerOutput, multi.MPerOutput   the N and the M of each output
+#   multi.N, multi.M        the N and the M that ALL outputs have; a ValueError if they differ. (For code that
+#                           needs a common value, such as a Keras model of the whole TLL.)
+#
+# A TLLnet has the same attributes for its one output (m = 1, outputs = [itself], lists of length 1), so code that
+# reads them works with either.
+#
+# TLL Format: the dictionary/file of a TLLnetMulti has the keys of the TLL Format of a TLLnet, with 'N' and 'M'
+# lists with one entry per output ('TLLFormatVersion' 0.2.0). fromTLLFormat also reads the older form, in which
+# 'N' and 'M' are integers common to all outputs, including the files of single-output TLLnet objects.
+class TLLnetMulti:
+
+    props = ['n','N','M','m','localLinearFns','selectorSets','TLLFormatVersion']
+    constructorArgs = {'input_dim':'n', 'output_dim':'m', 'linear_fns':'N', 'uo_regions':'M'}
+
+    # Either tlls, a list of single-output TLLnet objects (they are used as they are, not copied), or the
+    # dimensions of a TLL to create: linear_fns and uo_regions are an integer for all outputs, or a list with one
+    # entry per output.
+    def __init__(self, tlls=None, input_dim=1, output_dim=1, linear_fns=1, uo_regions=None):
+        self.TLLFormatVersion = '0.2.0'
+        if tlls is None:
+            assert type(output_dim) == int and output_dim >= 1 , 'output_dim must be an integer >=1.'
+            linear_fns = linear_fns if type(linear_fns) is list else [linear_fns for k in range(output_dim)]
+            uo_regions = uo_regions if type(uo_regions) is list else [uo_regions for k in range(output_dim)]
+            assert len(linear_fns) == output_dim and len(uo_regions) == output_dim, 'linear_fns and uo_regions must be an integer or a list with one entry per output.'
+            tlls = [self.newOutput(input_dim, linear_fns[k], uo_regions[k]) for k in range(output_dim)]
+        else:
+            tlls = list(tlls)
+            assert len(tlls) >= 1, 'A TLLnetMulti needs at least one output.'
+            for k, tll in enumerate(tlls):
+                assert isinstance(tll, TLLnet) and tll.m == 1, f'Output {k} must be a TLLnet object (with one output).'
+                assert tll.n == tlls[0].n, f'Output {k} has input dimension {tll.n}; output 0 has {tlls[0].n}.'
+        self._outputs = tlls
+
+    # The TLLnet of one output of a TLL that is created from its dimensions
+    def newOutput(self, input_dim, linear_fns, uo_regions):
+        return TLLnet(input_dim=input_dim, output_dim=1, linear_fns=linear_fns, uo_regions=uo_regions)
+
+    @property
+    def outputs(self):
+        return self._outputs
+    def __len__(self):
+        return len(self._outputs)
+    def __getitem__(self, out):
+        return self._outputs[out]
+    def __iter__(self):
+        return iter(self._outputs)
+
+    @property
+    def n(self):
+        return self._outputs[0].n
+    @property
+    def m(self):
+        return len(self._outputs)
+    @property
+    def dtype(self):
+        return self._outputs[0].dtype
+    @property
+    def NPerOutput(self):
+        return [tll.N for tll in self._outputs]
+    @property
+    def MPerOutput(self):
+        return [tll.M for tll in self._outputs]
+    @property
+    def N(self):
+        return self.commonValue('N')
+    @property
+    def M(self):
+        return self.commonValue('M')
+    def commonValue(self, prop):
+        vals = [getattr(tll, prop) for tll in self._outputs]
+        if any(v != vals[0] for v in vals):
+            raise ValueError(f'The outputs of this TLL do not have a common {prop}: {vals}. (Use {prop}PerOutput, or the {prop} of one output.)')
+        return vals[0]
+
+    @property
+    def localLinearFns(self):
+        return [tll.localLinearFns[0] for tll in self._outputs]
+    @property
+    def selectorSets(self):
+        return [tll.selectorSets[0] for tll in self._outputs]
+
+    def getLocalLinearFns(self):
+        return self.localLinearFns
+    def getSelectorSets(self):
+        return self.selectorSets
+    def getLocalLinearFnsCDD(self, out=None):
+        if out is not None:
+            assert out >= 0 and out < self.m, f'ERROR: TLL has only {self.m} outputs'
+            return self._outputs[out].getLocalLinearFnsCDD(out=0)
+        return [tll.getLocalLinearFnsCDD(out=0) for tll in self._outputs]
+
+    def setLocalLinearFns(self, localLinearFns):
+        assert len(localLinearFns) == self.m, 'Local linear functions must be specified for each output!'
+        for k in range(self.m):
+            assert localLinearFns[k][0].shape == (self._outputs[k].N,self.n) and localLinearFns[k][1].shape == (self._outputs[k].N,), 'Incorrect shape of local linear functions for output ' + str(k) + '!'
+        for k in range(self.m):
+            self._outputs[k].setLocalLinearFns([localLinearFns[k]])
+
+    def setSelectorSets(self, selectorSets):
+        assert len(selectorSets) == self.m, 'Selector sets must be specified for each output!'
+        for k in range(self.m):
+            assert len(selectorSets[k]) <= self._outputs[k].M, 'Too many selector sets specified for output ' + str(k) + '!'
+        for k in range(self.m):
+            self._outputs[k].setSelectorSets([selectorSets[k]])
+
+    def serialize(self):
+        for tll in self._outputs:
+            tll.serialize()
+    def deserialize(self):
+        for tll in self._outputs:
+            tll.deserialize()
+
+    def pointEval(self, pt):
+        return np.array([tll.pointEval(pt)[0] for tll in self._outputs],dtype=npDataType)
+
+    def activeLinearFunction(self, pt):
+        return [tll.activeLinearFunction(pt)[0] for tll in self._outputs]
+
+    # As TLLnet.evalAt, with one row per output: the values, the index of the active local linear function, and
+    # the min terms. (The last is an array with one row per output if the outputs have the same M, and otherwise
+    # a list of the arrays of the outputs.)
+    def evalAt(self, inPts, validateInput=True):
+        res = [tll.evalAt(inPts, validateInput=validateInput) for tll in self._outputs]
+        minTerms = [r[2] for r in res]
+        if all(mt.shape == minTerms[0].shape for mt in minTerms):
+            minTerms = np.concatenate(minTerms, axis=0)
+        return np.vstack([r[0] for r in res]), np.vstack([r[1] for r in res]), minTerms
+
+    def generateRandomCPWA(self, scale=1.0, ext=np.array([-10,10]), iterations=100000):
+        for tll in self._outputs:
+            tll.generateRandomCPWA(scale=scale, ext=ext, iterations=iterations)
+
+    def toPythonIntSelectorSets(self):
+        for tll in self._outputs:
+            tll.toPythonIntSelectorSets()
+
+    def copy(self):
+        return self.fromTLLFormat(self.save(), validateFile=False)
+
+    def save(self, fname=None):
+        saveDict = { \
+                'n': self.n, 'm': self.m, 'N': self.NPerOutput, 'M': self.MPerOutput, \
+                'localLinearFns': self.localLinearFns, 'selectorSets': self.selectorSets, \
+                'TLLFormatVersion': self.TLLFormatVersion \
+            }
+        if fname is not None:
+            with open(fname,'wb') as fp:
+                pickle.dump(saveDict,fp)
+        return saveDict
+
+    # Reads a TLL Format file or dictionary, of this class or of the older form (integers N and M common to all
+    # outputs, any number of outputs), and returns a dictionary in the form of this class (N and M lists).
+    @classmethod
+    def fromTLLFormatDict(cls, tllfile, validateFile=True):
+        if type(tllfile) != dict:
+            with open(tllfile, 'rb') as fp:
+                tllDict = pickle.load(fp)
+        else:
+            tllDict = tllfile
+            tllfile = 'Input dictionary'
+        if not all([p in tllDict for p in cls.props]):
+            raise(TypeError(f'{tllfile} does not contain a valid TLL Format. One or more properties are missing.'))
+        tllDict = dict(tllDict)
+        m = tllDict['m']
+        if validateFile:
+            for p in ['n','m']:
+                if type(tllDict[p]) != int or tllDict[p] < 0:
+                    raise(TypeError(f'{tllfile} does not contain a valid TLL format. {p} should be an integer > 0.'))
+        for p in ['N','M']:
+            if type(tllDict[p]) is not list:
+                # the older form: one value for all outputs
+                tllDict[p] = [tllDict[p] for k in range(m)]
+            else:
+                tllDict[p] = list(tllDict[p])
+        dtype = npDataType
+        if validateFile:
+            for p in ['N','M']:
+                if len(tllDict[p]) != m or any([(type(v) != int or v < 0) for v in tllDict[p]]):
+                    raise(TypeError(f'{tllfile} does not contain a valid TLL format. {p} should be an integer > 0, or a list of {m} of them (one per output).'))
+            for p in ['localLinearFns', 'selectorSets']:
+                if len(tllDict[p]) != m:
+                    raise(TypeError(f'{tllfile} does not contain a valid TLL format. {p} should be a list of length {m}'))
+
+            dtype = None
+            for j in range(m):
+                shp = {0:(tllDict['N'][j], tllDict['n']), 1:(tllDict['N'][j],) }
+                if type(tllDict['localLinearFns'][j]) != list or len(tllDict['localLinearFns'][j]) != 2:
+                    raise(TypeError(f'{tllfile} does not contain a valid TLL format. Element {j} of \'localLinearFns\' should be a list of length 2.'))
+                for k in [0,1]:
+                    if type(tllDict['localLinearFns'][j][k]) != np.ndarray or tllDict['localLinearFns'][j][k].shape != shp[k]:
+                        raise(TypeError(f'{tllfile} does not contain a valid TLL format. \'localLinearFns\' property should be a NumPy of shape {shp[k]}'))
+                    if j == 0 and k == 0:
+                        dtype = tllDict['localLinearFns'][j][k].dtype
+                    if tllDict['localLinearFns'][j][k].dtype != dtype:
+                        raise(TypeError(f'{tllfile} does not contain a valid TLL format. \'localLinearFns\' NumPy arrays should not be of different data types.'))
+                if type(tllDict['selectorSets'][j]) != list or len(tllDict['selectorSets'][j]) == 0:
+                    raise(TypeError(f'{tllfile} does not contain a valid TLL format. Element {j} of property \'selectorSets\' should be a list of length at least 1.'))
+                for k in range(len(tllDict['selectorSets'][j])):
+                    if (type(tllDict['selectorSets'][j][k]) != set and type(tllDict['selectorSets'][j][k]) != frozenset) \
+                                or any([(type(el) != int and type(el) != np.int64 and type(el) != np.uint64) for el in tllDict['selectorSets'][j][k]]) \
+                                or min(tllDict['selectorSets'][j][k]) < 0 \
+                                or max(tllDict['selectorSets'][j][k]) >= tllDict['N'][j]:
+                            raise(TypeError(f'{tllfile} does not contain a valid TLL format. Selector set {k} for output {j} should be a set of integers between 0 and {tllDict["N"][j]-1}'))
+        tllDict['dtype'] = dtype
+        return tllDict
+
+    @classmethod
+    def fromTLLFormat(cls, tllfile, validateFile=True):
+        tllDict = cls.fromTLLFormatDict(tllfile, validateFile=validateFile)
+        tll = cls(**{ky:tllDict[val] for ky, val in cls.constructorArgs.items() if val in tllDict})
+        for out in tll.outputs:
+            out.dtype = tllDict['dtype']
         tll.setLocalLinearFns(tllDict['localLinearFns'])
         tll.setSelectorSets(tllDict['selectorSets'])
 

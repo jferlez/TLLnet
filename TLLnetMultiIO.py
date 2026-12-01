@@ -1,4 +1,4 @@
-from TLLnet import TLLnet as TLLnetBase
+from TLLnet import TLLnetMulti
 
 import numpy as np
 import scipy.special
@@ -8,7 +8,6 @@ from keras.models import Sequential, Model
 from keras.layers import Dense, Activation, Input, Layer
 from keras import regularizers
 from keras import initializers
-from numpy.lib.function_base import select
 import tensorflow as tf
 from keras import backend as K
 import keras
@@ -44,14 +43,23 @@ except ImportError:
 
 typeMismatchWarning = True
 
-class TLLnet(TLLnetBase):
+# A TLLnetMulti that can be converted to and from a Keras model and ONNX.
+#
+# The Keras/ONNX network of a TLL is ONE network for all outputs, with the same number of local linear functions N
+# and of min terms M for each of them. So the methods that create, set or read that network need the outputs of
+# this TLL to have a common N and a common M, and raise a ValueError otherwise (see TLLnetMulti.N and .M); an
+# output with fewer selector sets than M has its last one repeated. Everything else works for any outputs.
+#
+# setLocalLinearFns and setSelectorSets of THIS object also update an existing Keras model; changes made through
+# one of its outputs (tll[k].setLocalLinearFns(...)) do not, until updateKeras() is called.
+class TLLnetMultiIO(TLLnetMulti):
 
-    def __init__(self, input_dim=1, output_dim=1, linear_fns=1, uo_regions=None, dtype=npDataType, dtypeKeras=tfDataType):
+    def __init__(self, tlls=None, input_dim=1, output_dim=1, linear_fns=1, uo_regions=None, dtype=npDataType, dtypeKeras=tfDataType):
         self.pool = None
         self.mgr = None
         self.returnQueue = None
+        self.model = None
         global typeMismatchWarning
-        self.dtype = dtype
         self.dtypeKeras = dtypeKeras
 
         if dtype != dtypeKeras and typeMismatchWarning:
@@ -66,9 +74,41 @@ class TLLnet(TLLnetBase):
             self.dtypeNpKeras = np.float64
 
 
-        super().__init__(input_dim=input_dim, output_dim=output_dim, linear_fns=linear_fns, uo_regions=uo_regions)
+        created = tlls is None
+        super().__init__(tlls=tlls, input_dim=input_dim, output_dim=output_dim, linear_fns=linear_fns, uo_regions=uo_regions)
+        if created:
+            for out in self.outputs:
+                out.dtype = dtype
+
+    def setLocalLinearFns(self, localLinearFns):
+        super().setLocalLinearFns(localLinearFns)
+        if self.model is not None:
+            self.updateKeras(selectors=False)
+
+    def setSelectorSets(self, selectorSets):
+        super().setSelectorSets(selectorSets)
+        if self.model is not None:
+            self.updateKeras(localLinearFns=False)
+
+    # Writes the local linear functions and/or the selector sets of the outputs into the Keras model
+    def updateKeras(self, localLinearFns=True, selectors=True):
+        assert self.model is not None, 'There is no Keras model: call createKeras() first.'
+        for k in range(self.m):
+            if localLinearFns:
+                self.setKerasLocalLinFns(self.localLinearFns[k][0].T, self.localLinearFns[k][1],out=k)
+            if selectors:
+                sIdx = 0
+                for j in range(self.M):
+                    self.setKerasSelector(self.selectorMatKerasFromSet(self.selectorSets[k][sIdx]), j, out=k)
+                    if sIdx < len(self.selectorSets[k]) - 1:
+                        sIdx += 1
+
+    def selectorMatKerasFromSet(self,actSet):
+        return self.outputs[0].selectorMatKerasFromSet(actSet)
 
     def createKeras(self, incBias=False, flat=False):
+        # (one network for all outputs: a ValueError here if they do not have a common N and a common M)
+        self.N, self.M
         self.flat = flat
         self.incBias = incBias
         self.inlayer = Input(shape=(self.n,), dtype=self.dtypeKeras)
@@ -142,13 +182,7 @@ class TLLnet(TLLnetBase):
         # self.linearLayer = self.model.layers[1]
         # self.selectorLayer = self.model.layers[2]
 
-        for k in range(self.m):
-            self.setKerasLocalLinFns(self.localLinearFns[k][0].T, self.localLinearFns[k][1],out=k)
-            sIdx = 0
-            for j in range(self.M):
-                self.setKerasSelector(self.selectorMatKerasFromSet(self.selectorSets[k][sIdx]), j, out=k)
-                if sIdx < len(self.selectorSets[k]) - 1:
-                    sIdx += 1
+        self.updateKeras()
 
 
     def setKerasLocalLinFns(self, kern, bias, out=0):
@@ -263,7 +297,7 @@ class TLLnet(TLLnetBase):
     @classmethod
     def fromTLLFormat(cls, tllfile, dtypeKeras=tfDataType, validateFile=True):
         tllDict = cls.fromTLLFormatDict(tllfile, validateFile=validateFile)
-        tll = cls(input_dim=tllDict['n'], output_dim=tllDict['m'], linear_fns=tllDict['N'], uo_regions=tllDict['M'], dtype=tllDict['dtype'], dtypeKeras=dtypeKeras)
+        tll = cls(input_dim=tllDict['n'], output_dim=tllDict['m'], linear_fns=tllDict['N'], uo_regions=tllDict['M'], dtype=(tllDict['dtype'] if tllDict['dtype'] is not None else npDataType), dtypeKeras=dtypeKeras)
         tll.setLocalLinearFns(tllDict['localLinearFns'])
         tll.setSelectorSets(tllDict['selectorSets'])
 
